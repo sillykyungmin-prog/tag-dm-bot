@@ -1,4 +1,5 @@
 import asyncio
+import io
 import logging
 import os
 
@@ -7,6 +8,8 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 from dotenv import load_dotenv
+
+from card_styles import minimal as render_minimal_card
 
 load_dotenv()
 
@@ -29,6 +32,11 @@ class TagBot(discord.Client):
         self.pool: asyncpg.Pool | None = None
         # {이 서버 id: {태그 서버 id: 역할 id}}
         self.tag_map: dict[int, dict[int, int]] = {}
+        # 태그 로그 설정 {서버 id: {"channel": 채널 id 또는 None, "init": 기준 상태 기록 여부}}
+        self.taglog: dict[int, dict] = {}
+        # 현재 "이 서버 태그"를 달고 있는 멤버 {(서버 id, 유저 id): 태그 글자}
+        self.tag_state: dict[tuple[int, int], str] = {}
+        self.verifying: set[tuple[int, int]] = set()
         self.sending_guilds: set[int] = set()
 
     async def setup_hook(self):
@@ -44,10 +52,36 @@ class TagBot(discord.Client):
             )
             """
         )
-        rows = await self.pool.fetch("SELECT guild_id, tag_guild_id, role_id FROM tag_links")
-        for r in rows:
+        await self.pool.execute(
+            """
+            CREATE TABLE IF NOT EXISTS taglog_settings (
+                guild_id    BIGINT PRIMARY KEY,
+                channel_id  BIGINT,
+                initialized BOOLEAN NOT NULL DEFAULT FALSE
+            )
+            """
+        )
+        await self.pool.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tag_state (
+                guild_id BIGINT NOT NULL,
+                user_id  BIGINT NOT NULL,
+                tag      TEXT   NOT NULL,
+                PRIMARY KEY (guild_id, user_id)
+            )
+            """
+        )
+
+        for r in await self.pool.fetch("SELECT guild_id, tag_guild_id, role_id FROM tag_links"):
             self.tag_map.setdefault(r["guild_id"], {})[r["tag_guild_id"]] = r["role_id"]
-        log.info("등록된 태그 서버-역할 %d개 로드", len(rows))
+        for r in await self.pool.fetch("SELECT guild_id, channel_id, initialized FROM taglog_settings"):
+            self.taglog[r["guild_id"]] = {"channel": r["channel_id"], "init": r["initialized"]}
+        for r in await self.pool.fetch("SELECT guild_id, user_id, tag FROM tag_state"):
+            self.tag_state[(r["guild_id"], r["user_id"])] = r["tag"]
+        log.info(
+            "로드 완료: 태그-역할 %d서버, 태그로그 %d서버, 태그 상태 %d명",
+            len(self.tag_map), len(self.taglog), len(self.tag_state),
+        )
 
         await self.tree.sync()
         self.periodic_sweep.start()
@@ -55,18 +89,21 @@ class TagBot(discord.Client):
     async def on_ready(self):
         log.info("로그인: %s (%s)", self.user, self.user.id)
 
-    # ---------- 자동 부여/회수 트리거 ----------
+    # ---------- 자동 부여/회수 + 태그 로그 트리거 ----------
     async def on_member_join(self, member: discord.Member):
-        await apply_member(member)
+        await handle_member(member)
 
     async def on_member_update(self, before: discord.Member, after: discord.Member):
-        await apply_member(after)
+        await handle_member(after, verify=True)
 
     async def on_user_update(self, before: discord.User, after: discord.User):
         for guild in self.guilds:
             member = guild.get_member(after.id)
             if member:
-                await apply_member(member)
+                await handle_member(member, verify=True)
+
+    async def on_member_remove(self, member: discord.Member):
+        await taglog_forget(member.guild.id, member.id)  # 서버를 나간 것은 '해제'로 알리지 않음
 
     @tasks.loop(minutes=SYNC_INTERVAL)
     async def periodic_sweep(self):
@@ -96,6 +133,24 @@ def equipped_tag_guild_id(member: discord.Member) -> int | None:
 def has_guild_tag(member: discord.Member, guild_id: int) -> bool:
     """멤버가 '이 서버'의 서버태그를 장착 중인지 확인 (/send용)."""
     return equipped_tag_guild_id(member) == guild_id
+
+
+def current_own_tag(member: discord.Member) -> str | None:
+    """멤버가 '이 서버'의 태그를 달고 있으면 그 글자, 아니면 None."""
+    if equipped_tag_guild_id(member) != member.guild.id:
+        return None
+    return getattr(member.primary_guild, "tag", None) or None
+
+
+async def handle_member(member: discord.Member, verify: bool = False):
+    try:
+        await apply_member(member)
+    except Exception:
+        log.exception("역할 처리 오류")
+    try:
+        await taglog_check(member, verify=verify)
+    except Exception:
+        log.exception("태그 로그 처리 오류")
 
 
 async def apply_member(
@@ -150,18 +205,131 @@ async def apply_member(
     return added, removed
 
 
+# ---------- 태그 로그 ----------
+async def taglog_forget(guild_id: int, user_id: int):
+    if client.tag_state.pop((guild_id, user_id), None) is not None:
+        await client.pool.execute(
+            "DELETE FROM tag_state WHERE guild_id = $1 AND user_id = $2", guild_id, user_id
+        )
+
+
+async def taglog_check(member: discord.Member, verify: bool = False):
+    """
+    저장된 마지막 상태와 현재 상태를 비교해 장착/해제를 감지하고 알림을 보낸다.
+    verify=True면 '해제'로 보이는 경우 REST로 한 번 더 확인한 뒤 알린다(오탐 방지).
+    """
+    if member.bot:
+        return
+    cfg = client.taglog.get(member.guild.id)
+    if cfg is None:  # /taglog를 한 번도 설정하지 않은 서버
+        return
+
+    guild = member.guild
+    key = (guild.id, member.id)
+    cur = current_own_tag(member)
+    prev = client.tag_state.get(key)
+    if cur == prev:
+        return
+
+    if cur is None and prev is not None and verify:
+        if key in client.verifying:
+            return
+        client.verifying.add(key)
+        try:
+            member = await guild.fetch_member(member.id)
+        except discord.HTTPException:
+            return
+        finally:
+            client.verifying.discard(key)
+        cur = current_own_tag(member)
+        prev = client.tag_state.get(key)
+        if cur == prev:
+            return
+
+    # 상태 갱신은 await 전에 동기적으로 (중복 알림 방지)
+    if cur is None:
+        client.tag_state.pop(key, None)
+    else:
+        client.tag_state[key] = cur
+
+    if cur is None:
+        await client.pool.execute(
+            "DELETE FROM tag_state WHERE guild_id = $1 AND user_id = $2", guild.id, member.id
+        )
+    else:
+        await client.pool.execute(
+            """
+            INSERT INTO tag_state (guild_id, user_id, tag) VALUES ($1, $2, $3)
+            ON CONFLICT (guild_id, user_id) DO UPDATE SET tag = EXCLUDED.tag
+            """,
+            guild.id, member.id, cur,
+        )
+
+    if prev is not None and cur is not None:
+        return  # 태그 글자만 바뀐 경우(서버 설정 변경)는 조용히 갱신
+    if not (cfg["init"] and cfg["channel"]):
+        return  # 기준 상태 기록 중이거나 알림이 꺼져 있음
+
+    kind = "equip" if cur else "release"
+    await send_taglog_card(member, kind, cur or prev)
+
+
+async def send_taglog_card(member: discord.Member, kind: str, tag: str):
+    guild = member.guild
+    cfg = client.taglog.get(guild.id)
+    channel = guild.get_channel(cfg["channel"]) if cfg and cfg["channel"] else None
+    if channel is None:
+        log.warning("태그 로그 채널을 찾을 수 없음: guild=%s", guild.id)
+        return
+    try:
+        avatar = await member.display_avatar.replace(size=256, static_format="png").read()
+    except (discord.HTTPException, discord.NotFound):
+        avatar = None
+    png = await asyncio.to_thread(
+        render_minimal_card, kind, member.display_name, member.name, member.id, tag, avatar
+    )
+    try:
+        await channel.send(file=discord.File(io.BytesIO(png), filename=f"tag_{kind}.png"))
+        log.info("태그 %s 알림: %s [%s]", "장착" if kind == "equip" else "해제", member, tag)
+    except (discord.Forbidden, discord.HTTPException):
+        log.warning("태그 로그 전송 실패: channel=%s", channel.id)
+
+
 async def sweep_guild(
-    guild: discord.Guild, extra_managed: frozenset[int] = frozenset()
+    guild: discord.Guild,
+    extra_managed: frozenset[int] = frozenset(),
+    roles: bool = True,
 ) -> tuple[int, int]:
-    """서버 전체 멤버를 REST로 새로 받아 점검. (부여 수, 회수 수) 반환."""
+    """서버 전체 멤버를 REST로 새로 받아 점검. (역할 부여 수, 회수 수) 반환."""
     mapping = client.tag_map.get(guild.id) or {}
-    if not mapping and not extra_managed:
+    do_roles = roles and bool(mapping or extra_managed)
+    do_log = guild.id in client.taglog
+    if not do_roles and not do_log:
         return 0, 0
+
     total_add = total_remove = 0
+    seen: set[int] = set()
     async for member in guild.fetch_members(limit=None):
-        a, r = await apply_member(member, mapping, extra_managed)
-        total_add += a
-        total_remove += r
+        seen.add(member.id)
+        if do_roles:
+            a, r = await apply_member(member, mapping, extra_managed)
+            total_add += a
+            total_remove += r
+        if do_log:
+            try:
+                await taglog_check(member)
+            except Exception:
+                log.exception("태그 로그 점검 오류")
+
+    if do_log:  # 서버에 없는 멤버의 기록 정리
+        stale = [k[1] for k in client.tag_state if k[0] == guild.id and k[1] not in seen]
+        for uid in stale:
+            client.tag_state.pop((guild.id, uid), None)
+        if stale:
+            await client.pool.execute(
+                "DELETE FROM tag_state WHERE guild_id = $1 AND user_id = ANY($2::bigint[])",
+                guild.id, stale,
+            )
     return total_add, total_remove
 
 
@@ -268,6 +436,78 @@ class SendModal(discord.ui.Modal, title="서버태그 멤버에게 DM 보내기"
 @app_commands.checks.has_permissions(administrator=True)
 async def send(interaction: discord.Interaction):
     await interaction.response.send_modal(SendModal())
+
+
+# ================= /taglog, /taglog_off =================
+@client.tree.command(name="taglog", description="서버태그 장착/해제 알림을 받을 채널을 지정합니다.")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(channel="알림 카드를 보낼 텍스트 채널")
+async def taglog_cmd(interaction: discord.Interaction, channel: discord.TextChannel):
+    guild = interaction.guild
+    perms = channel.permissions_for(guild.me)
+    missing = [
+        name for name, ok in (
+            ("채널 보기", perms.view_channel),
+            ("메시지 보내기", perms.send_messages),
+            ("파일 첨부", perms.attach_files),
+        ) if not ok
+    ]
+    if missing:
+        await interaction.response.send_message(
+            f"봇이 {channel.mention} 채널에서 필요한 권한이 없습니다: **{', '.join(missing)}**",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+
+    cfg = client.taglog.get(guild.id)
+    if cfg is None:
+        cfg = {"channel": None, "init": False}
+        client.taglog[guild.id] = cfg
+        await client.pool.execute(
+            "INSERT INTO taglog_settings (guild_id) VALUES ($1) ON CONFLICT DO NOTHING", guild.id
+        )
+
+    if not cfg["init"]:
+        # 처음 한 번: 알림 없이 현재 태그 장착 상태만 기록 (알림 폭주 방지)
+        await interaction.followup.send("현재 태그 장착 상태를 기록하는 중입니다...", ephemeral=True)
+        await sweep_guild(guild, roles=False)
+        cfg["init"] = True
+        await client.pool.execute(
+            "UPDATE taglog_settings SET initialized = TRUE WHERE guild_id = $1", guild.id
+        )
+
+    cfg["channel"] = channel.id
+    await client.pool.execute(
+        "UPDATE taglog_settings SET channel_id = $2 WHERE guild_id = $1", guild.id, channel.id
+    )
+    await interaction.followup.send(
+        f"태그 로그 채널을 {channel.mention}(으)로 지정했습니다.\n"
+        "이 서버의 태그를 장착하거나 해제하면 이 채널에 카드가 올라옵니다.",
+        ephemeral=True,
+    )
+
+
+@client.tree.command(name="taglog_off", description="서버태그 장착/해제 알림을 끕니다.")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def taglog_off_cmd(interaction: discord.Interaction):
+    cfg = client.taglog.get(interaction.guild.id)
+    if cfg is None or not cfg["channel"]:
+        await interaction.response.send_message("지정된 태그 로그 채널이 없습니다.", ephemeral=True)
+        return
+    cfg["channel"] = None
+    await client.pool.execute(
+        "UPDATE taglog_settings SET channel_id = NULL WHERE guild_id = $1", interaction.guild.id
+    )
+    await interaction.response.send_message(
+        "태그 로그 알림을 껐습니다. (꺼져 있는 동안의 변경은 기록만 하고 알리지 않습니다.)",
+        ephemeral=True,
+    )
 
 
 # ================= /set, /unset, /setlist, /syncroles =================

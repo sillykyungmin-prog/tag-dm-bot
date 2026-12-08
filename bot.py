@@ -32,7 +32,7 @@ class TagBot(discord.Client):
         self.pool: asyncpg.Pool | None = None
         # {이 서버 id: {태그 서버 id: 역할 id}}
         self.tag_map: dict[int, dict[int, int]] = {}
-        # 태그 로그 설정 {서버 id: {"channel": 채널 id 또는 None, "init": 기준 상태 기록 여부}}
+        # 태그 로그 설정 {서버 id: {"equip": 장착 알림 채널 id|None, "release": 해제 알림 채널 id|None, "init": 기준 상태 기록 여부}}
         self.taglog: dict[int, dict] = {}
         # 현재 "이 서버 태그"를 달고 있는 멤버 {(서버 id, 유저 id): 태그 글자}
         self.tag_state: dict[tuple[int, int], str] = {}
@@ -61,6 +61,16 @@ class TagBot(discord.Client):
             )
             """
         )
+        # 장착/해제 채널 분리: 새 컬럼 추가 + 기존 단일 채널 설정을 양쪽으로 이전
+        await self.pool.execute("ALTER TABLE taglog_settings ADD COLUMN IF NOT EXISTS equip_channel_id BIGINT")
+        await self.pool.execute("ALTER TABLE taglog_settings ADD COLUMN IF NOT EXISTS release_channel_id BIGINT")
+        await self.pool.execute(
+            """
+            UPDATE taglog_settings
+               SET equip_channel_id = channel_id, release_channel_id = channel_id, channel_id = NULL
+             WHERE channel_id IS NOT NULL
+            """
+        )
         await self.pool.execute(
             """
             CREATE TABLE IF NOT EXISTS tag_state (
@@ -74,8 +84,14 @@ class TagBot(discord.Client):
 
         for r in await self.pool.fetch("SELECT guild_id, tag_guild_id, role_id FROM tag_links"):
             self.tag_map.setdefault(r["guild_id"], {})[r["tag_guild_id"]] = r["role_id"]
-        for r in await self.pool.fetch("SELECT guild_id, channel_id, initialized FROM taglog_settings"):
-            self.taglog[r["guild_id"]] = {"channel": r["channel_id"], "init": r["initialized"]}
+        for r in await self.pool.fetch(
+            "SELECT guild_id, equip_channel_id, release_channel_id, initialized FROM taglog_settings"
+        ):
+            self.taglog[r["guild_id"]] = {
+                "equip": r["equip_channel_id"],
+                "release": r["release_channel_id"],
+                "init": r["initialized"],
+            }
         for r in await self.pool.fetch("SELECT guild_id, user_id, tag FROM tag_state"):
             self.tag_state[(r["guild_id"], r["user_id"])] = r["tag"]
         log.info(
@@ -267,17 +283,17 @@ async def taglog_check(member: discord.Member, verify: bool = False):
 
     if prev is not None and cur is not None:
         return  # 태그 글자만 바뀐 경우(서버 설정 변경)는 조용히 갱신
-    if not (cfg["init"] and cfg["channel"]):
-        return  # 기준 상태 기록 중이거나 알림이 꺼져 있음
-
     kind = "equip" if cur else "release"
+    if not (cfg["init"] and cfg.get(kind)):
+        return  # 기준 상태 기록 중이거나 해당 알림이 꺼져 있음
     await send_taglog_card(member, kind, cur or prev)
 
 
 async def send_taglog_card(member: discord.Member, kind: str, tag: str):
     guild = member.guild
     cfg = client.taglog.get(guild.id)
-    channel = guild.get_channel(cfg["channel"]) if cfg and cfg["channel"] else None
+    channel_id = cfg.get(kind) if cfg else None
+    channel = guild.get_channel(channel_id) if channel_id else None
     if channel is None:
         log.warning("태그 로그 채널을 찾을 수 없음: guild=%s", guild.id)
         return
@@ -439,13 +455,46 @@ async def send(interaction: discord.Interaction):
 
 
 # ================= /taglog, /taglog_off =================
+KIND_COLUMN = {"equip": "equip_channel_id", "release": "release_channel_id"}
+KIND_LABEL = {"equip": "장착", "release": "해제"}
+SET_CHOICES = [
+    app_commands.Choice(name="장착 알림", value="equip"),
+    app_commands.Choice(name="해제 알림", value="release"),
+    app_commands.Choice(name="장착+해제 모두", value="both"),
+]
+OFF_CHOICES = [
+    app_commands.Choice(name="장착 알림", value="equip"),
+    app_commands.Choice(name="해제 알림", value="release"),
+    app_commands.Choice(name="전체", value="both"),
+]
+
+
+def taglog_summary(cfg: dict) -> str:
+    return "\n".join(
+        f"{KIND_LABEL[k]} 알림: " + (f"<#{cfg[k]}>" if cfg.get(k) else "꺼짐")
+        for k in ("equip", "release")
+    )
+
+
 @client.tree.command(name="taglog", description="서버태그 장착/해제 알림을 받을 채널을 지정합니다.")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
-@app_commands.describe(channel="알림 카드를 보낼 텍스트 채널")
-async def taglog_cmd(interaction: discord.Interaction, channel: discord.TextChannel):
+@app_commands.describe(
+    channel="알림 카드를 보낼 텍스트 채널",
+    kind="어떤 알림을 이 채널로 보낼지 (비우면 장착+해제 모두)",
+)
+@app_commands.rename(kind="종류")
+@app_commands.choices(kind=SET_CHOICES)
+async def taglog_cmd(
+    interaction: discord.Interaction,
+    channel: discord.TextChannel,
+    kind: app_commands.Choice[str] | None = None,
+):
     guild = interaction.guild
+    mode = kind.value if kind else "both"
+    kinds = ["equip", "release"] if mode == "both" else [mode]
+
     perms = channel.permissions_for(guild.me)
     missing = [
         name for name, ok in (
@@ -465,7 +514,7 @@ async def taglog_cmd(interaction: discord.Interaction, channel: discord.TextChan
 
     cfg = client.taglog.get(guild.id)
     if cfg is None:
-        cfg = {"channel": None, "init": False}
+        cfg = {"equip": None, "release": None, "init": False}
         client.taglog[guild.id] = cfg
         await client.pool.execute(
             "INSERT INTO taglog_settings (guild_id) VALUES ($1) ON CONFLICT DO NOTHING", guild.id
@@ -480,13 +529,16 @@ async def taglog_cmd(interaction: discord.Interaction, channel: discord.TextChan
             "UPDATE taglog_settings SET initialized = TRUE WHERE guild_id = $1", guild.id
         )
 
-    cfg["channel"] = channel.id
+    for k in kinds:
+        cfg[k] = channel.id
+    sets = ", ".join(f"{KIND_COLUMN[k]} = $2" for k in kinds)
     await client.pool.execute(
-        "UPDATE taglog_settings SET channel_id = $2 WHERE guild_id = $1", guild.id, channel.id
+        f"UPDATE taglog_settings SET {sets} WHERE guild_id = $1", guild.id, channel.id
     )
+
+    what = "장착·해제" if mode == "both" else KIND_LABEL[mode]
     await interaction.followup.send(
-        f"태그 로그 채널을 {channel.mention}(으)로 지정했습니다.\n"
-        "이 서버의 태그를 장착하거나 해제하면 이 채널에 카드가 올라옵니다.",
+        f"{channel.mention}(으)로 **{what}** 알림 채널을 지정했습니다.\n\n현재 설정\n{taglog_summary(cfg)}",
         ephemeral=True,
     )
 
@@ -495,17 +547,30 @@ async def taglog_cmd(interaction: discord.Interaction, channel: discord.TextChan
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
-async def taglog_off_cmd(interaction: discord.Interaction):
+@app_commands.describe(kind="끌 알림 (비우면 전체)")
+@app_commands.rename(kind="종류")
+@app_commands.choices(kind=OFF_CHOICES)
+async def taglog_off_cmd(
+    interaction: discord.Interaction,
+    kind: app_commands.Choice[str] | None = None,
+):
     cfg = client.taglog.get(interaction.guild.id)
-    if cfg is None or not cfg["channel"]:
+    if cfg is None or not (cfg.get("equip") or cfg.get("release")):
         await interaction.response.send_message("지정된 태그 로그 채널이 없습니다.", ephemeral=True)
         return
-    cfg["channel"] = None
+
+    mode = kind.value if kind else "both"
+    kinds = ["equip", "release"] if mode == "both" else [mode]
+    for k in kinds:
+        cfg[k] = None
+    sets = ", ".join(f"{KIND_COLUMN[k]} = NULL" for k in kinds)
     await client.pool.execute(
-        "UPDATE taglog_settings SET channel_id = NULL WHERE guild_id = $1", interaction.guild.id
+        f"UPDATE taglog_settings SET {sets} WHERE guild_id = $1", interaction.guild.id
     )
+
+    what = "장착·해제" if mode == "both" else KIND_LABEL[mode]
     await interaction.response.send_message(
-        "태그 로그 알림을 껐습니다. (꺼져 있는 동안의 변경은 기록만 하고 알리지 않습니다.)",
+        f"**{what}** 알림을 껐습니다. (꺼져 있는 동안의 변경은 기록만 하고 알리지 않습니다.)\n\n현재 설정\n{taglog_summary(cfg)}",
         ephemeral=True,
     )
 
